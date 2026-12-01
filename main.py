@@ -62,7 +62,6 @@ class Peer:
         self.hand = []
         self.hands = {}  # Internal deterministic reconstruction; UI prints only self.hand.
         self.pass_sources = {}
-        self.missed_commits = set()  # (peer, age, turn) closed without a commit.
         self.skipped_choice = None
         self.last_pass = None
         self.remainder_options = {}
@@ -212,10 +211,8 @@ class Peer:
         if peer == self.identity:
             self.abort('Local seat was disconnected: '+detail, reason)
             return
-        # USER_QUIT and QUORUM_LOST identify the sender. Only the peer that is
-        # leaving sends those reasons. Survivors may announce evidence-based drops.
-        if reason in {'TIMEOUT', 'PROTOCOL_VIOLATION'}:
-            self.emit(Kind.DISCONNECT, dict(reason=reason))
+        # DISCONNECT identifies its sender, so only our own abort sends it.
+        # Removing a remote peer must not announce that we are leaving too.
         self.event.set()
         if len(self.live) < 3:
             self.abort('Fewer than three live peers', 'QUORUM_LOST')
@@ -325,8 +322,7 @@ class Peer:
                     if n > 1:
                         previous_age = (n-2)//6+1
                         previous_turn = (n-2)%6+1
-                        if (peer not in self.inbox[(Kind.ACTION_ANNOUNCE, previous_age, previous_turn)]
-                                and (peer, previous_age, previous_turn) not in self.missed_commits):
+                        if peer not in self.inbox[(Kind.ACTION_ANNOUNCE, previous_age, previous_turn)]:
                             self.error(peer, 'OUT_OF_PHASE', 'CARD_COMMIT before previous public action')
                             return
                         if payload['turn'] == 1 and peer not in self.inbox[(Kind.AGE_END, previous_age, 0)]:
@@ -378,8 +374,7 @@ class Peer:
                 if self.game is None or payload['age'] != self.age or self.turn != 6 or self.trace.phase not in {'DEALT', 'AGE_END'}:
                     self.error(peer, 'OUT_OF_PHASE', 'AGE_END before turn six / wrong Age')
                     return
-                if (peer not in self.inbox[(Kind.ACTION_ANNOUNCE, self.age, 6)]
-                        and (peer, self.age, 6) not in self.missed_commits):
+                if peer not in self.inbox[(Kind.ACTION_ANNOUNCE, self.age, 6)]:
                     self.error(peer, 'OUT_OF_PHASE', 'AGE_END before final public action')
                     return
             elif kind == Kind.SCORE_REPORT:

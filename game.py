@@ -726,12 +726,29 @@ class Game:
 
 
 
+# Compare a public payment with the private purchases accepted by this seller.
+def validate_purchases(app, peer, announcement):
+    # Only the seller can compare a private purchase with its public payment.
+    payment = app.view.validate_action(peer, announcement['age'], announcement)
+    announced = Counter()
+    if payment is not None:
+        for seller, resource, quantity in payment.buys:
+            if seller == app.identity:
+                announced[resource] += quantity
+    if announced != app.bought.get(peer, Counter()):
+        raise ValueError('ACTION_ANNOUNCE disagrees with accepted RESOURCE_BUY')
+
+
 # Act as seller for valid queries/buys and buyer for incoming offers. Use the pre-turn
 # snapshot for production and prices, track the latest offer, and prevent one buyer
 # overusing flexible production.
 def resource_receive(app, peer, kind, p):
     resource = p['resource']
     key = peer, resource
+    if (kind != Kind.RESOURCE_OFFER
+            and peer in app.inbox.get((Kind.ACTION_ANNOUNCE, app.age, app.turn), {})):
+        app.error(peer, 'OUT_OF_PHASE', f'{kind.name} after ACTION_ANNOUNCE')
+        return
     if kind == Kind.RESOURCE_QUERY:
         # Valid purchases cannot be refused, so offers are computed automatically.
         available = app.view.available(app.identity, resource)
@@ -907,40 +924,36 @@ async def draft_turn(app):
     app.choice_event.clear()
     fields = dict(age=app.age, turn=app.turn)
     # 1. COMMIT: lock in one legal card/action without disclosing the selection yet.
-    action = None
-    expected = app.live.copy()
     if app.skipped_choice != (app.age, app.turn):
         choice = await app.choose()
     if app.skipped_choice == (app.age, app.turn):
-        expected.discard(app.identity)
-        app.trace.event('Commit window closed before selection; observing the rest of this turn')
-    else:
-        name, action = choice
-        nonce = secrets.token_hex(32)
-        app.emit(Kind.CARD_COMMIT, dict(**fields, commitment=card_commit(name, action, nonce)))
-    commits = await app.barrier(Kind.CARD_COMMIT, app.timers.turn_timeout, app.age, app.turn, mode='turn', expected=expected)
+        # A slow local selection still needs a real action and a normal hand pass.
+        choice = app.hand[0], 'DISCARD'
+        app.trace.event('Selection timed out; committing a discard during the retry window')
+    name, action = choice
+    nonce = secrets.token_hex(32)
+    app.emit(Kind.CARD_COMMIT, dict(**fields, commitment=card_commit(name, action, nonce)))
+    for _ in range(2):
+        commits = await app.barrier(Kind.CARD_COMMIT, app.timers.turn_timeout,
+                                    app.age, app.turn, mode='turn')
+        for p in list(app.live):
+            if app.consensus.turn_barrier(p, p in commits):
+                app.drop(p, 'TIMEOUT', 'missed two consecutive CARD_COMMIT collection windows')
+        if app.aborted:
+            raise SessionEnded('Turn quorum lost')
+        if app.live <= commits.keys():
+            break
     if app.last_pass:
         app.last_pass.check_senders(app)
-    for p in list(app.live):
-        if p not in commits:
-            app.missed_commits.add((p, app.age, app.turn))
-        if app.consensus.turn_barrier(p, p in commits):
-            if p == app.identity:
-                app.abort('Missed two consecutive local commit windows', 'TIMEOUT')
-                raise SessionEnded('Local player timed out')
-            app.drop(p, 'TIMEOUT', 'missed two consecutive CARD_COMMIT barriers')
-    if app.aborted:
-        raise SessionEnded('Turn quorum lost')
     # A player may have left after another seat selected its card. Use the
     # surviving neighbors at this barrier for trade prices and stage payments.
     app.view.live = set(app.live)
-    active = set(commits) & app.live
+    active = set(app.live)
     # 2. REVEAL: include card_id only for BUILD; tucked/discarded cards stay off wire.
-    if action is not None:
-        reveal = dict(**fields, action=action, nonce=nonce)
-        if action == 'BUILD':
-            reveal['card_id'] = name
-        app.emit(Kind.CARD_REVEAL, reveal)
+    reveal = dict(**fields, action=action, nonce=nonce)
+    if action == 'BUILD':
+        reveal['card_id'] = name
+    app.emit(Kind.CARD_REVEAL, reveal)
     reveals = await app.barrier(Kind.CARD_REVEAL, app.timers.turn_timeout, app.age, app.turn, mode='wait', expected=active)
     active &= app.live
     selected, remaining = verify_revealed_hands(app, commits, reveals)
@@ -963,13 +976,17 @@ async def draft_turn(app):
     elif action == 'DISCARD':
         announcement = dict(**fields, action=action)
     # 4. ANNOUNCE: all peers collect the same public actions, then validate their binding.
-    if action is not None:
-        app.emit(Kind.ACTION_ANNOUNCE, announcement)
+    app.emit(Kind.ACTION_ANNOUNCE, announcement)
     announcements = await app.barrier(Kind.ACTION_ANNOUNCE, max(app.timers.turn_timeout, app.timers.resource_timeout*8),
                                        app.age, app.turn, mode='wait', expected=active)
     active &= app.live
     for p, a in announcements.items():
         revealed = reveals[p]
+        try:
+            validate_purchases(app, p, a)
+        except (KeyError, ValueError) as e:
+            app.error(p, 'MALFORMED_MESSAGE', str(e))
+            app.abort('Public payment contradicts resource purchases')
         if a['action'] != revealed['action']:
             legitimate = (a['action'] == 'DISCARD' and revealed['action'] in {'BUILD', 'WONDER_STAGE'} and
                           (p, ordinal(app.age, app.turn)) in app.timeout_actions)
@@ -988,11 +1005,6 @@ async def draft_turn(app):
         app.error(app.identity, 'MALFORMED_MESSAGE', f'Public round rejected: {e}')
         app.abort('Invalid public round transaction')
         raise SessionEnded('Invalid public round') from e
-    # Use only the surviving players who committed this turn for the pass.
-    for peer in app.live - active:
-        # Park a first-miss hand outside this pass. Set aside its last card by
-        # name so a returning seat has the correct count in any local ordering.
-        app.hands[peer] = sorted(app.hands[peer])[:7-app.turn]
     await pass_hands(app, active, remaining)
     app.trace.event(f'Turn {app.age}/{app.turn} complete; coins={app.game.boards[app.identity].coins}')
 

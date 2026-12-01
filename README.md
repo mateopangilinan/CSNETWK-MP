@@ -147,7 +147,7 @@ OpenAI ChatGPT was used to explain the specifications.
 - **Turn-six unused card.** Section 7.8 silently sets aside the final card, including for Babylon B. It produces no rewards, reveal or extra action. HAND_PASS is empty.
 - **Halikarnassus.** The RFC provides no message for choosing a discarded card. The implementation derives the first eligible card by name and Age and records the effect locally.
 - **Stage payments.** Wonder-stage announcements contain no payment allocation, so peers derive the same cheapest valid allocation.
-- **First missed commit.** The implementation temporarily parks that seat's hand and passes among seats that committed. The second consecutive miss triggers disconnection.
+- **First missed commit.** Retry the same turn's commit collection once before disconnecting a peer. A local selection timeout commits a normal discard during that retry; hands and live seats are not skipped.
 - **Scoring gaps.** Expected scores are frozen on entry to SCORING. Complete points-and-coins ties use the lowest original seat. A copied Scientists Guild adds its incremental score to Guilds. Military and total accept negative values for defeat penalties.
 - **Network reachability.** Discovery requires a shared broadcast domain. NAT, wireless client isolation and firewalls can prevent discovery.
 - **Permanent channel failure.** A failed directed channel can stall a hand pass while other channels remain healthy, as described in sections 6.3 and 12.4.

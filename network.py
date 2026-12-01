@@ -816,12 +816,7 @@ def handle_liveness(app, peer, kind, payload):
             app.check_channel_consensus(accused)
         return True
     if kind == Kind.DISCONNECT:
-        # A voluntary quit identifies its own sender. Failure markers lack
-        # a target field, so third-party removal must use verified evidence.
-        if payload['reason'] in {'USER_QUIT', 'QUORUM_LOST'}:
-            app.drop(peer, payload['reason'], 'sender ended its own participation')
-        else:
-            # No target field exists; a marker cannot evict its healthy sender.
-            app.trace.event(f'DISCONNECT marker from {peer}: {payload["reason"]}; decisions use verified evidence')
+        # Every DISCONNECT identifies the departing sender, regardless of reason.
+        app.drop(peer, payload['reason'], 'sender ended its own participation')
         return True
     return False
